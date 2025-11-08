@@ -168,5 +168,5 @@ This project is for demonstration purposes.
 
 ## Credits
 
-Made with ❤️ by Dhruv | Powered by OpenAI
+Made with ❤️ by Dhruv | Powered by HuggingFace
 
