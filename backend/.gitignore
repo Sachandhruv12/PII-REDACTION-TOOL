@@ -1,0 +1,14 @@
+node_modules/
+uploads/
+redacted/
+.env
+*.log
+.DS_Store
+
+# Python files (old backend)
+*.py
+__pycache__/
+venv/
+requirements.txt
+.python-version
+

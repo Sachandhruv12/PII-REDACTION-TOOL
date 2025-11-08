@@ -1,0 +1,1 @@
+Frontend for SafeText AI - PII Redactor (Upgrade)\nRun:\ncd frontend\nnpm install\nnpm run dev\nOpen http://localhost:5173
