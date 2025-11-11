@@ -3,380 +3,261 @@ import { PDFDocument, rgb } from 'pdf-lib';
 import { readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { v4 as uuidv4 } from 'uuid';
-import { findPIICandidates, shouldRedactWithLLM } from './llmRedactor.js';
+import { findPIICandidates } from './llmRedactor.js';
 
 /**
- * Extract text from PDF with page information
+ * Extract text with coordinates using pdf.js
  */
-async function extractTextFromPDF(filePath) {
+async function extractTextWithPositions(filePath) {
   try {
+    const pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs');
     const dataBuffer = readFileSync(filePath);
-    const data = await pdf(dataBuffer);
-    return {
-      text: data.text,
-      numPages: data.numpages
-    };
+    
+    const loadingTask = pdfjsLib.getDocument({
+      data: new Uint8Array(dataBuffer),
+      useSystemFonts: true
+    });
+    
+    const pdfDoc = await loadingTask.promise;
+    const pageData = [];
+    
+    for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
+      const page = await pdfDoc.getPage(pageNum);
+      const textContent = await page.getTextContent();
+      const viewport = page.getViewport({ scale: 1.0 });
+      
+      const items = textContent.items.map(item => ({
+        text: item.str,
+        x: item.transform[4],
+        y: viewport.height - item.transform[5],
+        width: item.width,
+        height: item.height,
+        pageHeight: viewport.height
+      }));
+      
+      pageData.push({
+        pageNum,
+        items,
+        viewport
+      });
+    }
+    
+    return pageData;
   } catch (error) {
-    console.error('Text extraction error:', error);
+    console.error('Error extracting text positions:', error);
     return null;
   }
 }
 
 /**
- * Get context around a text match (for better LLM decisions)
+ * Find all occurrences of text on a page
  */
-function getContext(text, start, end, radius = 150) {
-  const contextStart = Math.max(0, start - radius);
-  const contextEnd = Math.min(text.length, end + radius);
-  return text.substring(contextStart, contextEnd);
-}
-
-/**
- * Split text into approximate pages (for positioning)
- */
-function splitIntoPages(text, numPages) {
-  const avgCharsPerPage = Math.floor(text.length / numPages);
-  const pages = [];
-  let currentPos = 0;
+function findTextOccurrences(pageItems, searchText) {
+  const matches = [];
+  const normalizedSearch = searchText.toLowerCase().trim();
+  const searchWords = normalizedSearch.split(/\s+/);
   
-  for (let i = 0; i < numPages; i++) {
-    const start = currentPos;
-    const end = i === numPages - 1 ? text.length : start + avgCharsPerPage;
-    pages.push({
-      start,
-      end,
-      text: text.substring(start, end)
-    });
-    currentPos = end;
+  // Method 1: Direct exact match in single item
+  pageItems.forEach(item => {
+    const normalizedItem = item.text.toLowerCase().trim();
+    if (normalizedItem === normalizedSearch || normalizedItem.includes(normalizedSearch)) {
+      matches.push({
+        x: item.x,
+        y: item.y,
+        width: item.width,
+        height: item.height
+      });
+    }
+  });
+  
+  // Method 2: Match across multiple consecutive items (for multi-word phrases)
+  for (let i = 0; i < pageItems.length; i++) {
+    let combinedText = '';
+    let matchedItems = [];
+    let startX = Infinity;
+    let endX = -Infinity;
+    let startY = pageItems[i].y;
+    let maxHeight = 0;
+    
+    for (let j = i; j < Math.min(i + 15, pageItems.length); j++) {
+      const currentItem = pageItems[j];
+      combinedText += currentItem.text + ' ';
+      matchedItems.push(currentItem);
+      
+      startX = Math.min(startX, currentItem.x);
+      endX = Math.max(endX, currentItem.x + currentItem.width);
+      maxHeight = Math.max(maxHeight, currentItem.height);
+      
+      const normalizedCombined = combinedText.trim().toLowerCase();
+      
+      if (normalizedCombined.includes(normalizedSearch)) {
+        const width = endX - startX;
+        const isDuplicate = matches.some(m => 
+          Math.abs(m.x - startX) < 5 && Math.abs(m.y - startY) < 5
+        );
+        
+        if (!isDuplicate) {
+          matches.push({
+            x: startX,
+            y: startY,
+            width: width,
+            height: maxHeight
+          });
+        }
+        break;
+      }
+      
+      const allWordsPresent = searchWords.every(word => 
+        normalizedCombined.includes(word)
+      );
+      
+      if (allWordsPresent && searchWords.length > 1) {
+        const width = endX - startX;
+        const isDuplicate = matches.some(m => 
+          Math.abs(m.x - startX) < 5 && Math.abs(m.y - startY) < 5
+        );
+        
+        if (!isDuplicate) {
+          matches.push({
+            x: startX,
+            y: startY,
+            width: width,
+            height: maxHeight
+          });
+        }
+        break;
+      }
+    }
   }
   
-  return pages;
+  // Method 3: Find individual words if multi-word search failed
+  if (matches.length === 0 && searchWords.length > 1) {
+    for (const word of searchWords) {
+      if (word.length < 3) continue;
+      
+      pageItems.forEach(item => {
+        const normalizedItem = item.text.toLowerCase().trim();
+        if (normalizedItem === word || normalizedItem.includes(word)) {
+          const isDuplicate = matches.some(m => 
+            Math.abs(m.x - item.x) < 5 && Math.abs(m.y - item.y) < 5
+          );
+          
+          if (!isDuplicate) {
+            matches.push({
+              x: item.x,
+              y: item.y,
+              width: item.width,
+              height: item.height
+            });
+          }
+        }
+      });
+    }
+  }
+  
+  return matches;
 }
 
 /**
- * Redact PDF using smart LLM-based detection
+ * Get full text from PDF for PII detection
+ */
+async function getFullText(filePath) {
+  try {
+    const dataBuffer = readFileSync(filePath);
+    const data = await pdf(dataBuffer);
+    return data.text;
+  } catch (error) {
+    console.error('Error extracting text:', error);
+    return null;
+  }
+}
+
+/**
+ * Redact PDF with accurate positioning
  */
 export async function redactPDF(filePath, outputDir, redactTypes = [], useOCR = false, systemPrompt = '') {
   try {
-    // If OCR is requested, use OCR-based redaction
     if (useOCR) {
       const { redactScannedPDF } = await import('./ocrProcessor.js');
       return await redactScannedPDF(filePath, outputDir, redactTypes, systemPrompt);
     }
+
+    console.log('📄 Processing PDF...');
     
-    // Extract text from text-based PDF
-    const textData = await extractTextFromPDF(filePath);
-    
-    if (!textData || !textData.text) {
-      // If no text found, try OCR as fallback
+    const fullText = await getFullText(filePath);
+    if (!fullText) {
       console.log('⚠️  No text found in PDF, attempting OCR...');
       const { redactScannedPDF } = await import('./ocrProcessor.js');
       return await redactScannedPDF(filePath, outputDir, redactTypes, systemPrompt);
     }
 
-    const fullText = textData.text;
-    const numPages = textData.numPages;
+    console.log('📍 Extracting text positions...');
+    const pageData = await extractTextWithPositions(filePath);
+    if (!pageData) {
+      console.log('⚠️  Could not get text positions, attempting OCR...');
+      const { redactScannedPDF } = await import('./ocrProcessor.js');
+      return await redactScannedPDF(filePath, outputDir, redactTypes, systemPrompt);
+    }
 
-    // Filter redact types
     const activeTypes = redactTypes.length > 0 ? redactTypes : ['email', 'phone', 'name', 'address', 'id'];
-    
-    // Find PII candidates
     const allCandidates = findPIICandidates(fullText);
-    
-    // Filter by active types
-    const filteredCandidates = allCandidates.filter(c => 
-      activeTypes.includes(c.type.toLowerCase())
-    );
+    const toRedact = allCandidates.filter(c => activeTypes.includes(c.type.toLowerCase()));
 
-    console.log(`Found ${filteredCandidates.length} PII candidates of types: ${[...new Set(filteredCandidates.map(c => c.type))].join(', ')}`);
+    console.log(`Found ${toRedact.length} PII items to redact: ${[...new Set(toRedact.map(c => c.type))].join(', ')}`);
 
-    // Use LLM to filter out false positives (institutions, projects, etc.)
-    const contextWindow = 200;
-    const toRedact = [];
-    const hasOpenAI = !!process.env.HUGGINGFACE_API_KEY;
-    
-    if (!hasOpenAI) {
-      console.log('⚠️  No OpenAI API key found. Using basic filtering (may redact institution names).');
-    }
-    
-    // Process candidates with LLM filtering
-    for (const candidate of filteredCandidates) {
-      const context = getContext(fullText, candidate.start, candidate.end, contextWindow);
-      
-      // Check for institution/project indicators in context
-      const lowerContext = context.toLowerCase();
-      const hasInstitutionHint = [
-        'university', 'college', 'school', 'institute', 'project', 'company', 
-        'ltd', 'inc', 'corp', 'organization', 'department', 'team', 'works',
-        'technologies', 'systems', 'solutions', 'services'
-      ].some(hint => lowerContext.includes(hint));
-      
-      let shouldRedact = false;
-      
-      // For emails, phones, IDs - ALWAYS redact by default (they're clearly PII)
-      // These should NEVER be skipped unless LLM explicitly says no with high confidence
-      if (['email', 'phone', 'id'].includes(candidate.type)) {
-        shouldRedact = true; // Default: ALWAYS redact
-        
-        // Only check with LLM if context suggests it might be part of institution
-        // But if LLM fails or is uncertain, STILL redact (safety first for PII)
-        if (hasInstitutionHint && hasOpenAI) {
-          try {
-            const decision = await shouldRedactWithLLM(candidate.text, context, candidate.type);
-            // Only skip if LLM explicitly says NO with high confidence
-            if (decision.shouldRedact === false && decision.confidence === 'high') {
-              shouldRedact = false;
-              console.log(`    ⚠️  LLM says skip ${candidate.type} (high confidence)`);
-            } else {
-              // LLM says yes, or is uncertain - redact for safety
-              shouldRedact = true;
-            }
-          } catch (error) {
-            // LLM failed (429, etc.) - default to redacting for safety
-            // Don't log every 429 error (too noisy)
-            shouldRedact = true;
-          }
-        }
-        // If no institution hint, definitely redact (no LLM check needed)
-      }
-      // For names - use LLM if available, otherwise use basic heuristics
-      else if (candidate.type === 'name') {
-        const nameText = candidate.text.toLowerCase();
-        
-        // Check if it's clearly a section header
-        const isSectionHeader = [
-          'education', 'skills', 'experience', 'projects', 'coursework', 
-          'technical', 'professional', 'relevant', 'leadership', 'responsibility',
-          'present', 'stack', 'business', 'rule', 'core', 'national', 'talent',
-          'search', 'examination', 'web', 'development', 'master', 'course',
-          'oriented programming', 'data structures', 'database management',
-          'operating system', 'software defined', 'networking'
-        ].some(header => nameText.includes(header));
-        
-        // Check if it's clearly an institution name
-        const isInstitution = [
-          'university', 'college', 'school', 'institute', 'vidyalaya', 'thapar',
-          'technologies', 'systems', 'solutions', 'services', 'pvt', 'ltd', 'inc'
-        ].some(inst => nameText.includes(inst));
-        
-        // Check if it's a skill/attribute phrase (not a personal name)
-        const isSkillOrAttribute = [
-          'innovative', 'thinking', 'self', 'teaching', 'project', 'work',
-          'creative', 'problem', 'solving', 'team', 'player', 'communication',
-          'analytical', 'critical', 'detail', 'oriented', 'time', 'management',
-          'adaptable', 'flexible', 'proactive', 'collaborative', 'independent'
-        ].some(skill => nameText.includes(skill));
-        
-        // Check if it's a job title or role
-        const isJobTitle = [
-          'developer', 'engineer', 'manager', 'analyst', 'designer', 'architect',
-          'consultant', 'specialist', 'coordinator', 'director', 'lead', 'senior',
-          'junior', 'assistant', 'executive', 'officer'
-        ].some(title => nameText.includes(title));
-        
-        if (isSectionHeader || isInstitution || isSkillOrAttribute || isJobTitle) {
-          shouldRedact = false;
-          const reason = isSectionHeader ? 'section header' : 
-                        isInstitution ? 'institution' : 
-                        isSkillOrAttribute ? 'skill/attribute' : 'job title';
-          console.log(`    ⚠️  Skipping "${candidate.text}" - appears to be ${reason}`);
-        } else {
-          // Likely a personal name - check if it's a simple 2-word name
-          const words = candidate.text.trim().split(/\s+/);
-          const isSimpleName = words.length === 2 && 
-                              words.every(w => w.length > 1 && w[0] === w[0].toUpperCase());
-          
-          if (isSimpleName) {
-            // Simple 2-word capitalized name - likely personal name, redact it
-            shouldRedact = true;
-          } else if (hasOpenAI) {
-            // More complex - use LLM
-            try {
-              const decision = await shouldRedactWithLLM(candidate.text, context, candidate.type);
-              shouldRedact = decision.shouldRedact;
-            } catch (error) {
-              // LLM failed - be conservative, don't redact if uncertain
-              console.log(`    ⚠️  LLM check failed for name, skipping to avoid false positives`);
-              shouldRedact = false;
-            }
-          } else {
-            // No LLM - be conservative, only redact if it's a simple name
-            shouldRedact = isSimpleName && !hasInstitutionHint;
-          }
-        }
-      }
-      // For addresses - use LLM if available
-      else if (candidate.type === 'address') {
-        if (hasOpenAI) {
-          try {
-            const decision = await shouldRedactWithLLM(candidate.text, context, candidate.type);
-            shouldRedact = decision.shouldRedact;
-          } catch (error) {
-            // LLM failed - use basic heuristic
-            console.log(`    ⚠️  LLM check failed for address, using basic heuristic`);
-            shouldRedact = !hasInstitutionHint;
-          }
-        } else {
-          // Basic heuristic: redact addresses unless clearly institutional
-          shouldRedact = !hasInstitutionHint;
-        }
-      }
-      
-      if (shouldRedact) {
-        toRedact.push(candidate);
-        console.log(`✓ Will redact ${candidate.type}: "${candidate.text.substring(0, 50)}"`);
-      } else {
-        const reason = hasInstitutionHint ? 'likely institution/project' : 'filtered by LLM';
-        console.log(`✗ Skipping ${candidate.type}: "${candidate.text.substring(0, 50)}" (${reason})`);
-      }
-    }
-
-    console.log(`\n📊 Summary: ${toRedact.length} out of ${filteredCandidates.length} candidates will be redacted`);
-
-    // Load PDF with pdf-lib
     const pdfBytes = readFileSync(filePath);
     const pdfDoc = await PDFDocument.load(pdfBytes);
     const pages = pdfDoc.getPages();
 
-    // Split text into pages for mapping
-    const pageTexts = splitIntoPages(fullText, numPages);
+    let redactionCount = 0;
 
-    // For each page, find and redact text
-    for (let pageIndex = 0; pageIndex < pages.length && pageIndex < pageTexts.length; pageIndex++) {
-      const page = pages[pageIndex];
-      const pageInfo = pageTexts[pageIndex];
-      const { width, height } = page.getSize();
-
-      // Find candidates on this page
-      const pageCandidates = toRedact.filter(cand => 
-        cand.start >= pageInfo.start && cand.end <= pageInfo.end
-      );
-
-      // Redact each candidate
-      if (pageCandidates.length > 0) {
-        console.log(`  Page ${pageIndex + 1}: Found ${pageCandidates.length} items to redact`);
+    for (const { pageNum, items, viewport } of pageData) {
+      const page = pages[pageNum - 1];
+      const { height: pageHeight } = page.getSize();
+      
+      for (const candidate of toRedact) {
+        const matches = findTextOccurrences(items, candidate.text);
         
-        // Group candidates by approximate vertical position (line)
-        const lineGroups = new Map();
-        const textLines = pageInfo.text.split('\n');
-        let currentTextPos = 0;
-        
-        for (let lineIdx = 0; lineIdx < textLines.length; lineIdx++) {
-          const line = textLines[lineIdx];
-          const lineStart = pageInfo.start + currentTextPos;
-          const lineEnd = lineStart + line.length;
-          
-          // Find candidates on this line
-          const lineCandidates = pageCandidates.filter(cand => 
-            cand.start >= lineStart && cand.start < lineEnd
-          );
-          
-          if (lineCandidates.length > 0) {
-            if (!lineGroups.has(lineIdx)) {
-              lineGroups.set(lineIdx, []);
-            }
-            lineGroups.get(lineIdx).push(...lineCandidates);
-          }
-          
-          currentTextPos += line.length + 1; // +1 for newline
+        if (matches.length === 0) {
+          console.log(`⚠️  Could not find "${candidate.text}" on page ${pageNum}`);
+          continue;
         }
         
-        // Redact each candidate individually with improved positioning
-        for (const candidate of pageCandidates) {
-          try {
-            // Find which line this candidate is on and its position within that line
-            let lineIdx = -1;
-            let charPosInLine = 0;
-            let lineStart = pageInfo.start;
-            let foundLine = '';
-            
-            for (let i = 0; i < textLines.length; i++) {
-              const lineEnd = lineStart + textLines[i].length;
-              if (candidate.start >= lineStart && candidate.start < lineEnd) {
-                lineIdx = i;
-                foundLine = textLines[i];
-                charPosInLine = candidate.start - lineStart;
-                break;
-              }
-              lineStart = lineEnd + 1; // +1 for newline
-            }
-            
-            if (lineIdx === -1 || !foundLine) continue;
-            
-            // Calculate Y position: PDF coordinates start from bottom
-            // Use a more accurate line height calculation
-            const avgLineHeight = 14; // Average line height in points
-            const totalEstimatedLines = Math.ceil(height / avgLineHeight);
-            const actualLineHeight = height / Math.max(textLines.length, totalEstimatedLines);
-            const yPos = height - ((lineIdx + 1) * actualLineHeight);
-            
-            // Calculate X position more accurately
-            // Find the actual position of the text in the line
-            const lineBeforeCandidate = foundLine.substring(0, charPosInLine);
-            const candidateInLine = foundLine.substring(charPosInLine, charPosInLine + candidate.text.length);
-            
-            // Estimate character width (monospace approximation: ~6 points per char for 12pt font)
-            const charWidth = 6;
-            const xStart = width * 0.1 + (lineBeforeCandidate.length * charWidth);
-            const textWidth = Math.max(candidate.text.length * charWidth * 1.3, 30); // At least 30 points wide
-            
-            // Draw multiple overlapping rectangles to ensure coverage
-            // This compensates for positioning inaccuracies
-            const rectHeight = Math.max(18, actualLineHeight * 0.9);
-            
-            // Main rectangle
-            page.drawRectangle({
-              x: Math.max(width * 0.05, xStart - 5), // Slight left padding
-              y: Math.max(0, yPos - rectHeight * 0.5),
-              width: Math.min(textWidth + 10, width * 0.9 - xStart), // Slight right padding
-              height: rectHeight,
-              color: rgb(0, 0, 0),
-              opacity: 1.0
-            });
-            
-            // Additional smaller rectangles for better coverage
-            if (candidate.text.length > 5) {
-              // Left side coverage
-              page.drawRectangle({
-                x: Math.max(width * 0.05, xStart - 8),
-                y: Math.max(0, yPos - rectHeight * 0.5),
-                width: 15,
-                height: rectHeight,
-                color: rgb(0, 0, 0),
-                opacity: 1.0
-              });
-              
-              // Right side coverage
-              page.drawRectangle({
-                x: Math.min(width * 0.9, xStart + textWidth - 7),
-                y: Math.max(0, yPos - rectHeight * 0.5),
-                width: 15,
-                height: rectHeight,
-                color: rgb(0, 0, 0),
-                opacity: 1.0
-              });
-            }
-            
-            console.log(`    ✓ Redacted ${candidate.type} "${candidate.text.substring(0, 30)}..." at line ${lineIdx + 1}, pos ${Math.round(xStart)}`);
-          } catch (error) {
-            console.warn(`    ✗ Could not redact "${candidate.text}":`, error.message);
-          }
+        for (const match of matches) {
+          const rectY = pageHeight - match.y - match.height;
+          const padding = 3;
+          const extraWidth = match.width * 0.05;
+          
+          page.drawRectangle({
+            x: match.x - padding,
+            y: rectY - padding,
+            width: match.width + (padding * 2) + extraWidth,
+            height: match.height + (padding * 2),
+            color: rgb(0, 0, 0),
+            opacity: 1,
+          });
+
+          redactionCount++;
+          console.log(`✓ Redacted ${candidate.type}: "${candidate.text.substring(0, 40)}..." on page ${pageNum}`);
         }
-      } else {
-        console.log(`  Page ${pageIndex + 1}: No items to redact on this page`);
       }
     }
 
-    // Save redacted PDF
+    if (redactionCount === 0) {
+      console.log('⚠️  Warning: No text positions found for redaction.');
+    }
+
     const outputId = uuidv4();
     const outputPath = join(outputDir, `${outputId}.pdf`);
-    const pdfBytesModified = await pdfDoc.save();
-    writeFileSync(outputPath, pdfBytesModified);
+    const modifiedPdfBytes = await pdfDoc.save();
+    writeFileSync(outputPath, modifiedPdfBytes);
 
+    console.log(`✅ Redaction complete! ${redactionCount} items redacted.`);
+    console.log(`📁 Output: ${outputPath}`);
+    
     return outputPath;
   } catch (error) {
-    console.error('PDF redaction error:', error);
+    console.error('❌ PDF redaction error:', error);
     throw error;
   }
 }
-
